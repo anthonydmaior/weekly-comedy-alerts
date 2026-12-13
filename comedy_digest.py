@@ -64,13 +64,17 @@ SITES = [
      "url": "https://www.punchlinephilly.com", "city": "Philadelphia", "state": "PA"},
     {"name": "Stress Factory (New Brunswick)", "type": "seatengine",
      "url": "https://newbrunswick.stressfactory.com", "city": "New Brunswick", "state": "NJ"},
-    {"name": "Philly Improv Theater", "type": "jsonld",
-     "url": "https://phillyimprovtheater.com/", "city": "Philadelphia", "state": "PA"},
     # {"name": "Example ICS feed", "type": "ics",
     #  "url": "https://example.com/calendar.ics", "city": "Cherry Hill", "state": "NJ"},
 ]
 SITE_TIMEZONE = "America/New_York"
-USER_AGENT = "Mozilla/5.0 (comedy-digest script; personal use)"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+SITE_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 # -----------------------------------------------------------------------------
 
 
@@ -381,6 +385,20 @@ def parse_punchline_events(page_html, site):
     return events
 
 
+def get_with_retry(url, tries=4):
+    """GET with pauses between attempts when a site says 'slow down' (429/503)."""
+    import time
+    last = None
+    for attempt in range(tries):
+        r = requests.get(url, headers=SITE_HEADERS, timeout=30)
+        if r.status_code not in (429, 503):
+            r.raise_for_status()
+            return r
+        last = r
+        time.sleep(5 * (attempt + 1) ** 2)  # 5s, 20s, 45s, 80s
+    last.raise_for_status()
+
+
 def fetch_sites():
     start, end = window()
     start_n = start.astimezone().replace(tzinfo=None) - timedelta(hours=3)
@@ -388,8 +406,7 @@ def fetch_sites():
     events = []
     for site in SITES:
         try:
-            r = requests.get(site["url"], headers={"User-Agent": USER_AGENT}, timeout=30)
-            r.raise_for_status()
+            r = get_with_retry(site["url"])
         except requests.RequestException as e:
             print(f"Site error ({site['name']}): {e}", file=sys.stderr)
             continue
