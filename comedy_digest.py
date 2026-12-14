@@ -240,6 +240,9 @@ def parse_jsonld_events(page_html, site):
                 "state": addr.get("addressRegion") or site.get("state", ""),
                 "url": obj.get("url") or site["url"],
                 "source": site["name"],
+                "image": (obj.get("image") if isinstance(obj.get("image"), str)
+                          else (obj.get("image") or [""])[0] if isinstance(obj.get("image"), list)
+                          else (obj.get("image") or {}).get("url", "")) or "",
             })
     return events
 
@@ -300,6 +303,21 @@ def strip_tags(s):
     return html.unescape(re.sub(r"<[^>]+>", " ", s)).strip()
 
 
+def find_image(fragment, base=""):
+    """Return the first usable image URL inside an HTML fragment, or ''."""
+    m = re.search(r'<img[^>]+?(?:data-src|data-lazy-src|src)=["\']([^"\']+)["\']', fragment, re.I)
+    if not m:
+        return ""
+    src = html.unescape(m.group(1))
+    if src.startswith("data:"):
+        return ""
+    if src.startswith("//"):
+        return "https:" + src
+    if src.startswith("/"):
+        return base + src
+    return src
+
+
 def parse_seatengine_events(page_html, site):
     """Seat Engine pages: link to /events/ID, then a date like 'December 13 - December 16'."""
     base = site["url"].split("/", 3)[:3]
@@ -312,11 +330,15 @@ def parse_seatengine_events(page_html, site):
         re.S,
     )
     events, current = [], None
+    images = {}
     for m in token.finditer(page_html):
         if m.group(2):  # an event link
+            img = find_image(m.group(3), base)
+            if img:
+                images.setdefault(m.group(2), img)
             title = strip_tags(m.group(3))
             if title:
-                current = (title, m.group(1))
+                current = (title, m.group(1), m.group(2))
             continue
         if not current:
             continue
@@ -331,7 +353,7 @@ def parse_seatengine_events(page_html, site):
             end_d = datetime(infer_year(m2n, int(d2)) or y1, m2n, int(d2))
             if end_d < start_d:
                 end_d = end_d.replace(year=end_d.year + 1)
-        title, url = current
+        title, url, event_id = current
         if url.startswith("/"):
             url = base + url
         day = start_d
@@ -340,9 +362,12 @@ def parse_seatengine_events(page_html, site):
                 "title": title, "datetime": day, "time_known": False,
                 "venue": site["name"], "city": site.get("city", ""),
                 "state": site.get("state", ""), "url": url, "source": site["name"],
+                "image": "", "_id": event_id,
             })
             day += timedelta(days=1)
         current = None
+    for e in events:  # attach photos (an event's image may come from an earlier link)
+        e["image"] = images.get(e.pop("_id", ""), "")
     return events
 
 
@@ -385,6 +410,9 @@ def parse_punchline_events(page_html, site):
     return events
 
 
+FAILED_SITES = []  # (name, url) of sites that could not be checked
+
+
 def get_with_retry(url, tries=4):
     """GET with pauses between attempts when a site says 'slow down' (429/503)."""
     import time
@@ -409,6 +437,7 @@ def fetch_sites():
             r = get_with_retry(site["url"])
         except requests.RequestException as e:
             print(f"Site error ({site['name']}): {e}", file=sys.stderr)
+            FAILED_SITES.append((site["name"], site["url"]))
             continue
         if site["type"] == "ics":
             found = parse_ics_events(r.text, site)
@@ -419,7 +448,9 @@ def fetch_sites():
         else:
             found = parse_jsonld_events(r.text, site)
         found = [e for e in found if start_n <= e["datetime"] <= end_n]
-        print(f"{site['name']}: {len(found)} events in window", file=sys.stderr)
+        with_photos = sum(1 for e in found if e.get("image"))
+        print(f"{site['name']}: {len(found)} events in window, {with_photos} with photos",
+              file=sys.stderr)
         events.extend(found)
     return events
 
@@ -449,35 +480,85 @@ def dedupe(events):
     return out
 
 
+def fmt_time(e):
+    if not e.get("time_known"):
+        return "Time TBA"
+    return e["datetime"].strftime("%I:%M %p").lstrip("0")
+
+
 def build_html(events):
     start, end = window()
     by_day = defaultdict(list)
     for e in events:
         by_day[e["datetime"].date()].append(e)
 
-    parts = [
-        "<html><body style='font-family:Arial,sans-serif;max-width:700px;margin:auto;'>",
-        "<h2>Stand-Up Comedy: Philadelphia &amp; New Jersey</h2>",
-        f"<p style='color:#666'>{start:%b %d} &ndash; {end:%b %d, %Y} "
-        f"&middot; {len(events)} shows found</p>",
+    maroon, cream = "#7a1f2b", "#fbf6ee"
+    esc = html.escape
+    out = [
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#efeae2;'>",
+        "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
+        "style='background:#efeae2;'><tr><td align='center' style='padding:20px 10px;'>",
+        "<table role='presentation' width='640' cellpadding='0' cellspacing='0' "
+        f"style='max-width:640px;width:100%;background:{cream};border-radius:8px;overflow:hidden;"
+        "font-family:Georgia,\"Times New Roman\",serif;color:#2b2b2b;'>",
+        # header
+        f"<tr><td style='background:{maroon};padding:28px 24px;text-align:center;'>"
+        "<div style='color:#f3d9a4;font-size:12px;letter-spacing:3px;"
+        "font-family:Arial,sans-serif;'>THE WEEKLY</div>"
+        "<div style='color:#ffffff;font-size:30px;font-weight:bold;margin:6px 0;'>"
+        "Philly &amp; Jersey Comedy Report</div>"
+        f"<div style='color:#f3d9a4;font-size:14px;font-family:Arial,sans-serif;'>"
+        f"{start:%B %d} &ndash; {end:%B %d, %Y} &middot; {len(events)} shows</div>"
+        "</td></tr>",
     ]
     if not events:
-        parts.append("<p>No shows found this period.</p>")
+        out.append("<tr><td style='padding:24px;font-family:Arial,sans-serif;'>"
+                   "No shows found this period.</td></tr>")
     for day in sorted(by_day):
-        parts.append(f"<h3 style='border-bottom:1px solid #ddd;padding-bottom:4px'>{day:%A, %B %d}</h3><ul>")
+        out.append(
+            f"<tr><td style='padding:22px 24px 6px;'>"
+            f"<div style='font-size:20px;font-weight:bold;color:{maroon};"
+            f"border-bottom:2px solid {maroon};padding-bottom:6px;'>"
+            f"{day:%A, %B %d}</div></td></tr>"
+        )
         for e in by_day[day]:
-            t = e["datetime"].strftime("%-I:%M %p") if e["time_known"] and os.name != "nt" else (
-                e["datetime"].strftime("%I:%M %p").lstrip("0") if e["time_known"] else "Time TBA")
-            title = html.escape(e["title"])
-            link = f"<a href='{html.escape(e['url'])}'>{title}</a>" if e["url"] else title
-            parts.append(
-                f"<li style='margin-bottom:8px'><b>{link}</b><br>"
-                f"{t} &middot; {html.escape(e['venue'])}, {html.escape(e['city'])}, {e['state']}</li>"
+            city = "" if e["city"] and e["city"].lower() in e["venue"].lower() else e["city"]
+            where = ", ".join(x for x in (e["venue"], city, e["state"]) if x)
+            img = (f"<td width='120' valign='top' style='padding-right:14px;'>"
+                   f"<img src='{esc(e['image'])}' width='120' alt='{esc(e['title'])}' "
+                   f"style='display:block;width:120px;max-width:120px;height:auto;border-radius:6px;'>"
+                   f"</td>") if e.get("image") else ""
+            button = (f"<a href='{esc(e['url'])}' style='display:inline-block;margin-top:8px;"
+                      f"background:{maroon};color:#ffffff;text-decoration:none;padding:7px 14px;"
+                      f"border-radius:4px;font-size:13px;font-family:Arial,sans-serif;'>"
+                      f"Get tickets</a>") if e.get("url") else ""
+            out.append(
+                "<tr><td style='padding:10px 24px;'>"
+                "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
+                "style='background:#ffffff;border:1px solid #e6dccb;border-radius:6px;'>"
+                f"<tr><td style='padding:12px;'><table role='presentation' width='100%' "
+                f"cellpadding='0' cellspacing='0'><tr>{img}"
+                f"<td valign='top'><div style='font-size:17px;font-weight:bold;'>{esc(e['title'])}</div>"
+                f"<div style='font-size:13px;color:#555;font-family:Arial,sans-serif;margin-top:4px;'>"
+                f"{fmt_time(e)} &middot; {esc(where)}</div>{button}</td></tr></table></td></tr>"
+                "</table></td></tr>"
             )
-        parts.append("</ul>")
-    parts.append("<p style='color:#999;font-size:12px'>Sources: Ticketmaster, SeatGeek, and venue websites."
-                 "</p></body></html>")
-    return "\n".join(parts)
+    if FAILED_SITES:
+        links = ", ".join(f"<a href='{esc(u)}' style='color:{maroon};'>{esc(n)}</a>"
+                          for n, u in FAILED_SITES)
+        out.append(
+            "<tr><td style='padding:16px 24px;'><div style='background:#fff6e5;padding:10px;"
+            "border-radius:4px;font-size:13px;font-family:Arial,sans-serif;'>"
+            f"Couldn&rsquo;t check these venues automatically this week, so their shows aren&rsquo;t "
+            f"listed above: {links}</div></td></tr>"
+        )
+    out.append(
+        f"<tr><td style='background:#2b2b2b;color:#bbb;padding:16px 24px;font-size:12px;"
+        "text-align:center;font-family:Arial,sans-serif;'>Compiled automatically from venue "
+        "websites and ticketing sites. Always confirm dates and times with the venue before you go."
+        "</td></tr></table></td></tr></table></body></html>"
+    )
+    return "\n".join(out)
 
 
 def send_email(html_body, count):
