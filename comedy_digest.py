@@ -133,6 +133,8 @@ def fetch_ticketmaster():
                     "state": state,
                     "url": ev.get("url", ""),
                     "source": "Ticketmaster",
+                    "image": next((i["url"] for i in sorted(ev.get("images", []),
+                                   key=lambda i: -i.get("width", 0))[:1]), ""),
                 })
             pages = data.get("page", {})
             page += 1
@@ -182,7 +184,9 @@ def fetch_seatgeek():
                 "state": state,
                 "url": ev.get("url", ""),
                 "source": "SeatGeek",
+                "image": ((ev.get("performers") or [{}])[0].get("image") or ""),
             })
+    print(f"SeatGeek: {len(events)} events found (before removing duplicates)", file=sys.stderr)
     return events
 
 
