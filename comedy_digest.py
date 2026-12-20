@@ -35,6 +35,8 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")  # Gmail: use an App Password
 EMAIL_TO = os.getenv("EMAIL_TO", SMTP_USER)
 
 DAYS_AHEAD = int(os.getenv("DAYS_AHEAD", "14"))
+# "weekly" (default) = next few days, photo cards. "monthly" = whole calendar month, compact list.
+MODE = os.getenv("DIGEST_MODE", "weekly").strip().lower()
 RADIUS_MILES = int(os.getenv("RADIUS_MILES", "30"))
 ALLOWED_STATES = {"PA", "NJ"}
 
@@ -55,6 +57,8 @@ OUTPUT_HTML = os.getenv("OUTPUT_HTML", "comedy_digest.html")
 #   type "punchline":  Live Nation club sites like punchlinephilly.com
 #   type "jsonld":     page embeds schema.org Event data (try this for other sites)
 #   type "ics":        URL is a calendar feed (.ics)
+#   type "ocean":      theoceanac.com event calendar
+#   type "linkonly":   just show a link in the email (for sites that can't be read)
 # "city"/"state" are used when the page doesn't give a venue address.
 # These are starting points: confirm each URL works for you, then add your own.
 SITES = [
@@ -64,9 +68,20 @@ SITES = [
      "url": "https://www.punchlinephilly.com", "city": "Philadelphia", "state": "PA"},
     {"name": "Stress Factory (New Brunswick)", "type": "seatengine",
      "url": "https://newbrunswick.stressfactory.com", "city": "New Brunswick", "state": "NJ"},
+    {"name": "Ocean Casino Resort (Atlantic City)", "type": "ocean",
+     "url": "https://www.theoceanac.com/entertainment/event-calendar?f%5B0%5D=event_type%3A201",
+     "city": "Atlantic City", "state": "NJ"},
+    # type "linkonly": not read by the script; shown as a link in the email footer
+    {"name": "Borgata comedy (Atlantic City)", "type": "linkonly",
+     "url": "https://borgata.mgmresorts.com/en/entertainment/entertainment-search-results.html"
+            "?filter=property,Borgata_Hotel_Casino_Spa~Category,comedy~Date,2026-12-15,2027-03-15"
+            "~Sort%20by,date_earliest_to_latest"},
     # {"name": "Example ICS feed", "type": "ics",
     #  "url": "https://example.com/calendar.ics", "city": "Cherry Hill", "state": "NJ"},
 ]
+# Shows whose title matches any of these patterns are left out of the digest.
+EXCLUDE_PATTERNS = [r"\bdrag\b", r"\bbig wig\b"]
+
 SITE_TIMEZONE = "America/New_York"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -79,9 +94,18 @@ SITE_HEADERS = {
 
 
 def window():
-    start = datetime.now(timezone.utc)
-    end = start + timedelta(days=DAYS_AHEAD)
-    return start, end
+    """Weekly: now through DAYS_AHEAD days. Monthly: the 1st through the end of this month (Eastern)."""
+    now = datetime.now(timezone.utc)
+    if MODE == "monthly":
+        from zoneinfo import ZoneInfo
+        local = now.astimezone(ZoneInfo(SITE_TIMEZONE))
+        first = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if first.month == 12:
+            nxt = first.replace(year=first.year + 1, month=1)
+        else:
+            nxt = first.replace(month=first.month + 1)
+        return first.astimezone(timezone.utc), nxt.astimezone(timezone.utc)
+    return now, now + timedelta(days=DAYS_AHEAD)
 
 
 def fetch_ticketmaster():
@@ -160,13 +184,20 @@ def fetch_seatgeek():
             "per_page": 100,
             "sort": "datetime_local.asc",
         }
-        try:
-            r = requests.get("https://api.seatgeek.com/2/events", params=params, timeout=30)
-            r.raise_for_status()
-        except requests.RequestException as e:
-            print(f"SeatGeek error ({name}): {e}", file=sys.stderr)
-            continue
-        for ev in r.json().get("events", []):
+        results = []
+        for page in range(1, 6):  # up to 500 events per search area
+            params["page"] = page
+            try:
+                r = requests.get("https://api.seatgeek.com/2/events", params=params, timeout=30)
+                r.raise_for_status()
+            except requests.RequestException as e:
+                print(f"SeatGeek error ({name}): {e}", file=sys.stderr)
+                break
+            batch = r.json().get("events", [])
+            results.extend(batch)
+            if len(batch) < params["per_page"]:
+                break
+        for ev in results:
             venue = ev.get("venue", {})
             state = venue.get("state", "")
             if state not in ALLOWED_STATES:
@@ -414,7 +445,73 @@ def parse_punchline_events(page_html, site):
     return events
 
 
+
+def parse_ocean_events(page_html, site):
+    """theoceanac.com calendar: image, 'August 22', '8:00PM', title, venue, ticket link."""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", page_html)
+    text = re.sub(r"(?is)<img[^>]+?(?:data-src|src)=[\"']([^\"']+)[\"'][^>]*>", r"\n##IMG##\1\n", text)
+    text = re.sub(r"(?is)<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>", r"\n@@\1@@\n", text)
+    text = re.sub(r"<[^>]+>", "\n", text)
+    lines = [html.unescape(l).strip() for l in text.splitlines() if l.strip()]
+    # only the filtered calendar list, not the "Headliners" carousel above it
+    for i, l in enumerate(lines):
+        if l.lower().startswith("clear all filters"):
+            lines = lines[i + 1:]
+            break
+    month_re = "|".join(MONTHS)
+    date_pat = re.compile(rf"^({month_re}) (\d{{1,2}})$")
+    time_pat = re.compile(r"^\d{1,2}:\d{2}\s?[AP]M$", re.I)
+    skip = {"learn more", "get tickets", "sold out"}
+    base = "https://" + site["url"].split("/")[2]
+    events = []
+    for i, line in enumerate(lines):
+        dm = date_pat.match(line)
+        if not dm:
+            continue
+        month, day_n = MONTHS[dm.group(1)], int(dm.group(2))
+        year = infer_year(month, day_n)
+        if not year:
+            continue
+        image = ""
+        for back in lines[max(0, i - 4):i]:
+            if back.startswith("##IMG##"):
+                image = back[7:]
+        when, title, venue, url, ticket = None, "", "", site["url"], ""
+        for nxt in lines[i + 1:i + 14]:
+            if date_pat.match(nxt):
+                break
+            if nxt.startswith("@@"):
+                href = nxt.strip("@")
+                if "ticketmaster" in href and not ticket:
+                    ticket = href
+                elif not title and url == site["url"]:
+                    url = href if href.startswith("http") else base + href
+                continue
+            if nxt.startswith("##IMG##") or nxt.lower() in skip:
+                continue
+            if time_pat.match(nxt) and not when:
+                when = nxt.replace(" ", "").upper()
+            elif not title:
+                title = nxt
+            elif not venue:
+                venue = nxt
+        if not title:
+            continue
+        dt = datetime(year, month, day_n)
+        if when:
+            dt = datetime.strptime(f"{dt:%Y-%m-%d} {when}", "%Y-%m-%d %I:%M%p")
+        events.append({
+            "title": title, "datetime": dt, "time_known": bool(when),
+            "venue": f"Ocean Casino Resort ({venue})" if venue else site["name"],
+            "city": site.get("city", ""), "state": site.get("state", ""),
+            "url": ticket or url, "source": site["name"],
+            "image": image if image.startswith("http") else (base + image if image.startswith("/") else image),
+        })
+    return events
+
+
 FAILED_SITES = []  # (name, url) of sites that could not be checked
+LINK_ONLY = []     # (name, url) of sites shown as plain links
 
 
 def get_with_retry(url, tries=4):
@@ -433,10 +530,17 @@ def get_with_retry(url, tries=4):
 
 def fetch_sites():
     start, end = window()
-    start_n = start.astimezone().replace(tzinfo=None) - timedelta(hours=3)
-    end_n = end.astimezone().replace(tzinfo=None)
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(SITE_TIMEZONE)
+    start_n = start.astimezone(tz).replace(tzinfo=None)
+    if MODE != "monthly":
+        start_n -= timedelta(hours=3)  # keep shows that started a little while ago
+    end_n = end.astimezone(tz).replace(tzinfo=None)
     events = []
     for site in SITES:
+        if site["type"] == "linkonly":
+            LINK_ONLY.append((site["name"], site["url"]))
+            continue
         try:
             r = get_with_retry(site["url"])
         except requests.RequestException as e:
@@ -449,6 +553,8 @@ def fetch_sites():
             found = parse_seatengine_events(r.text, site)
         elif site["type"] == "punchline":
             found = parse_punchline_events(r.text, site)
+        elif site["type"] == "ocean":
+            found = parse_ocean_events(r.text, site)
         else:
             found = parse_jsonld_events(r.text, site)
         found = [e for e in found if start_n <= e["datetime"] <= end_n]
@@ -471,6 +577,11 @@ def parse_dt(utc_str, local_date, local_time):
 
 def norm(s):
     return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def is_excluded(event):
+    title = event["title"].lower()
+    return any(re.search(p, title) for p in EXCLUDE_PATTERNS)
 
 
 def dedupe(events):
@@ -496,6 +607,11 @@ def build_html(events):
     for e in events:
         by_day[e["datetime"].date()].append(e)
 
+    if MODE == "monthly":
+        from zoneinfo import ZoneInfo
+        period_label = start.astimezone(ZoneInfo(SITE_TIMEZONE)).strftime("%B %Y")
+    else:
+        period_label = f"{start:%B %d} &ndash; {end:%B %d, %Y}"
     maroon, cream = "#7a1f2b", "#fbf6ee"
     esc = html.escape
     out = [
@@ -508,11 +624,11 @@ def build_html(events):
         # header
         f"<tr><td style='background:{maroon};padding:28px 24px;text-align:center;'>"
         "<div style='color:#f3d9a4;font-size:12px;letter-spacing:3px;"
-        "font-family:Arial,sans-serif;'>THE WEEKLY</div>"
+        f"font-family:Arial,sans-serif;'>{'THE MONTHLY' if MODE == 'monthly' else 'THE WEEKLY'}</div>"
         "<div style='color:#ffffff;font-size:30px;font-weight:bold;margin:6px 0;'>"
         "Philly &amp; Jersey Comedy Report</div>"
         f"<div style='color:#f3d9a4;font-size:14px;font-family:Arial,sans-serif;'>"
-        f"{start:%B %d} &ndash; {end:%B %d, %Y} &middot; {len(events)} shows</div>"
+        f"{period_label} &middot; {len(events)} shows</div>"
         "</td></tr>",
     ]
     if not events:
@@ -528,6 +644,17 @@ def build_html(events):
         for e in by_day[day]:
             city = "" if e["city"] and e["city"].lower() in e["venue"].lower() else e["city"]
             where = ", ".join(x for x in (e["venue"], city, e["state"]) if x)
+            if MODE == "monthly":
+                # compact one-line rows keep a month of shows under Gmail's size limit
+                name = (f"<a href='{esc(e['url'])}' style='color:#2b2b2b;text-decoration:none;'>"
+                        f"{esc(e['title'])}</a>") if e.get("url") else esc(e["title"])
+                out.append(
+                    "<tr><td style='padding:5px 24px;'><div style='font-size:14px;line-height:1.45;"
+                    "font-family:Arial,sans-serif;'>"
+                    f"<span style='color:#7a1f2b;'>{fmt_time(e)}</span> &middot; <b>{name}</b>"
+                    f"<br><span style='color:#666;font-size:13px;'>{esc(where)}</span></div></td></tr>"
+                )
+                continue
             img = (f"<td width='120' valign='top' style='padding-right:14px;'>"
                    f"<img src='{esc(e['image'])}' width='120' alt='{esc(e['title'])}' "
                    f"style='display:block;width:120px;max-width:120px;height:auto;border-radius:6px;'>"
@@ -553,8 +680,15 @@ def build_html(events):
         out.append(
             "<tr><td style='padding:16px 24px;'><div style='background:#fff6e5;padding:10px;"
             "border-radius:4px;font-size:13px;font-family:Arial,sans-serif;'>"
-            f"Couldn&rsquo;t check these venues automatically this week, so their shows aren&rsquo;t "
+            f"Couldn&rsquo;t check these venues automatically this time, so their shows aren&rsquo;t "
             f"listed above: {links}</div></td></tr>"
+        )
+    if LINK_ONLY:
+        links = " &middot; ".join(f"<a href='{esc(u)}' style='color:{maroon};'>{esc(n)}</a>"
+                                  for n, u in LINK_ONLY)
+        out.append(
+            "<tr><td style='padding:8px 24px 16px;'><div style='font-size:13px;"
+            "font-family:Arial,sans-serif;'><b>Also worth checking:</b> " + links + "</div></td></tr>"
         )
     out.append(
         f"<tr><td style='background:#2b2b2b;color:#bbb;padding:16px 24px;font-size:12px;"
@@ -570,7 +704,12 @@ def send_email(html_body, count):
         print("Email not configured; HTML file saved only.", file=sys.stderr)
         return
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Comedy this week in Philly & NJ ({count} shows)"
+    if MODE == "monthly":
+        from zoneinfo import ZoneInfo
+        month = window()[0].astimezone(ZoneInfo(SITE_TIMEZONE)).strftime("%B %Y")
+        msg["Subject"] = f"Comedy this month in Philly & NJ: {month} ({count} shows)"
+    else:
+        msg["Subject"] = f"Comedy this week in Philly & NJ ({count} shows)"
     msg["From"] = SMTP_USER
     msg["To"] = EMAIL_TO
     msg.attach(MIMEText(html_body, "html"))
@@ -583,10 +722,17 @@ def send_email(html_body, count):
 
 def main():
     events = dedupe(fetch_ticketmaster() + fetch_seatgeek() + fetch_sites())
+    kept = [e for e in events if not is_excluded(e)]
+    if len(kept) != len(events):
+        print(f"Filtered out {len(events) - len(kept)} excluded events (e.g. drag shows)", file=sys.stderr)
+    events = kept
     body = build_html(events)
     with open(OUTPUT_HTML, "w", encoding="utf-8") as f:
         f.write(body)
-    print(f"Found {len(events)} shows; saved to {OUTPUT_HTML}")
+    print(f"Found {len(events)} shows; saved to {OUTPUT_HTML} ({len(body) // 1024} KB, mode: {MODE})")
+    if len(body) > 100 * 1024:
+        print("Warning: email is over ~100 KB, so Gmail may cut it off with a 'View entire message' link.",
+              file=sys.stderr)
     send_email(body, len(events))
 
 
