@@ -1,0 +1,51 @@
+name: Monthly comedy digest
+
+on:
+  schedule:
+    # 12 PM Eastern on the 1st of each month: 17:00 UTC in winter (EST),
+    # 16:00 UTC in summer (EDT). Both are scheduled; the check below lets
+    # only the correct one continue, no matter how late GitHub starts it.
+    - cron: "0 16 1 * *"
+    - cron: "0 17 1 * *"
+  workflow_dispatch: {}   # lets you run it manually from the Actions tab
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide whether this is the right run
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          OFFSET=$(TZ=America/New_York date +%z)
+          GO=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then GO=true; fi
+          if [ "$SCHEDULE" = "0 17 1 * *" ] && [ "$OFFSET" = "-0500" ]; then GO=true; fi
+          if [ "$SCHEDULE" = "0 16 1 * *" ] && [ "$OFFSET" = "-0400" ]; then GO=true; fi
+          echo "event=$EVENT_NAME schedule=$SCHEDULE offset=$OFFSET go=$GO"
+          echo "go=$GO" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.go == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        if: steps.gate.outputs.go == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Build and email the monthly digest
+        if: steps.gate.outputs.go == 'true'
+        env:
+          DIGEST_MODE: monthly
+          TICKETMASTER_API_KEY: ${{ secrets.TICKETMASTER_API_KEY }}
+          SEATGEEK_CLIENT_ID: ${{ secrets.SEATGEEK_CLIENT_ID }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python comedy_digest.py
